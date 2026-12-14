@@ -15,7 +15,7 @@ from aiogram.exceptions import (
     TelegramNetworkError,
 )
 
-from common.db.gacha import roll_once, ROLL_COST_DEFAULT
+from common.db.gacha import roll_once, ROLL_COST_DEFAULT, PITY_EPIC, PITY_LEGENDARY
 from common.db.utilities import get_usernames_by_ids
 from common.db.gacha_menus import upsert_gacha_menu, get_gacha_menu_owner
 from yuri.handlers.card import get_user_avatar_file_id, get_legacy_avatar
@@ -81,13 +81,13 @@ def _build_roll_top_html(dropped_user_id: int, dropped_username: str | None, cop
 def _build_pity_html(since_epic: int, since_legendary: int) -> str:
     since_epic = int(since_epic)
     since_legendary = int(since_legendary)
-    epic_left = max(0, 30 - since_epic)
-    lega_left = max(0, 70 - since_legendary)
+    epic_left = max(0, PITY_EPIC - since_epic)
+    lega_left = max(0, PITY_LEGENDARY - since_legendary)
 
     return "\n".join(
         [
-            f"Гарант EPIC: <code>{since_epic}/30</code> (осталось ~<code>{epic_left}</code>)",
-            f"Гарант LEGENDARY: <code>{since_legendary}/70</code> (осталось ~<code>{lega_left}</code>)",
+            f"Гарант EPIC: <code>{since_epic}/{PITY_EPIC}</code> (осталось ~<code>{epic_left}</code>)",
+            f"Гарант LEGENDARY: <code>{since_legendary}/{PITY_LEGENDARY}</code> (осталось ~<code>{lega_left}</code>)",
         ]
     )
 

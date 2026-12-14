@@ -8,6 +8,7 @@ from aiogram.types import InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from common.db.utilities import get_usernames_by_ids
+from common.db.gacha_sell import get_inventory_item, sell_price
 from yuri.handlers.gacha import send_card_by_user_id
 
 logger = logging.getLogger(__name__)
@@ -19,6 +20,7 @@ CB_PAGE = "yuri:coll:page"
 CB_OPEN = "yuri:coll:open"
 CB_BACK = "yuri:coll:back"
 CB_NOOP = "yuri:coll:noop"
+CB_SELL = "yuri:coll:sell"  # обработчик — в sellcard.py
 
 
 # -------------------- helpers --------------------
@@ -143,9 +145,18 @@ def _kb_collection(
     return kb.as_markup()
 
 
-def _kb_back(owner_id: int, page: int) -> InlineKeyboardMarkup:
+def kb_card_view(owner_id: int, page: int, card_user_id: int, copies: int, rarity: str) -> InlineKeyboardMarkup:
+    """Клавиатура открытой карточки: «Продать дубль» (если есть лишние копии) и «Назад»."""
     kb = InlineKeyboardBuilder()
+    duplicates = max(0, copies - 1)
+    if duplicates > 0:
+        price = sell_price(rarity)
+        kb.button(
+            text=f"💰 Продать дубль +{price} (лишних: {duplicates})",
+            callback_data=f"{CB_SELL}:{owner_id}:{page}:{card_user_id}",
+        )
     kb.button(text="🔙 Назад к коллекции", callback_data=f"{CB_BACK}:{owner_id}:{page}")
+    kb.adjust(1)
     return kb.as_markup()
 
 
@@ -155,54 +166,11 @@ async def _noop(q: types.CallbackQuery):
     await q.answer()
 
 
-# -------------------- command --------------------
-@router.message(F.text.func(lambda t: t and t.lower().strip() == "юри коллекция"))
-async def yuri_collection(message: types.Message, pool):
-    chat_id = message.chat.id
-    owner_id = message.from_user.id
-    page = 1
-
+async def _render_page(pool, chat_id: int, owner_id: int, page: int):
+    """Текст и клавиатура страницы коллекции. None — коллекция пуста."""
     total = await _count_collection(pool, chat_id, owner_id)
     if total <= 0:
-        await message.answer("<b>Коллекция Юри</b>\n\n<i>Пусто.</i>", parse_mode="HTML")
-        return
-
-    pages = max(1, math.ceil(total / PAGE_SIZE))
-    rows = await _fetch_collection_page(pool, chat_id, owner_id, page)
-
-    ids = [int(r["card_user_id"]) for r in rows]
-    names = await get_usernames_by_ids(pool, ids)
-
-    await message.answer(
-        _build_header(page, pages),
-        parse_mode="HTML",
-        reply_markup=_kb_collection(owner_id, page, pages, list(rows), names),
-    )
-
-
-# -------------------- pagination --------------------
-@router.callback_query(F.data.startswith(f"{CB_PAGE}:"))
-async def yuri_collection_page(q: types.CallbackQuery, pool):
-    await q.answer()
-    if not q.message:
-        return
-
-    parts = (q.data or "").split(":")
-    if len(parts) < 5:
-        return
-
-    owner_id = int(parts[-2])
-    page = int(parts[-1])
-
-    if q.from_user.id != owner_id:
-        await q.answer("Это меню не для тебя", show_alert=True)
-        return
-
-    chat_id = q.message.chat.id
-    total = await _count_collection(pool, chat_id, owner_id)
-    if total <= 0:
-        await q.message.edit_text("<b>Коллекция Юри</b>\n\n<i>Пусто.</i>", parse_mode="HTML")
-        return
+        return None
 
     pages = max(1, math.ceil(total / PAGE_SIZE))
     page = max(1, min(page, pages))
@@ -211,31 +179,77 @@ async def yuri_collection_page(q: types.CallbackQuery, pool):
     ids = [int(r["card_user_id"]) for r in rows]
     names = await get_usernames_by_ids(pool, ids)
 
-    await q.message.edit_text(
-        _build_header(page, pages),
-        parse_mode="HTML",
-        reply_markup=_kb_collection(owner_id, page, pages, list(rows), names),
-    )
+    return _build_header(page, pages), _kb_collection(owner_id, page, pages, list(rows), names)
+
+
+def parse_cb(data: str | None, n_ints: int) -> list[int] | None:
+    """Достаёт n_ints чисел с конца callback_data. None — данные битые."""
+    parts = (data or "").split(":")
+    if len(parts) < 3 + n_ints:
+        return None
+    try:
+        return [int(x) for x in parts[-n_ints:]]
+    except ValueError:
+        return None
+
+
+EMPTY_TEXT = "<b>Коллекция Юри</b>\n\n<i>Пусто.</i>"
+
+
+# -------------------- command --------------------
+@router.message(F.text.func(lambda t: t and t.lower().strip() == "юри коллекция"))
+async def yuri_collection(message: types.Message, pool):
+    rendered = await _render_page(pool, message.chat.id, message.from_user.id, 1)
+    if rendered is None:
+        await message.answer(EMPTY_TEXT, parse_mode="HTML")
+        return
+
+    text, kb = rendered
+    await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+# -------------------- pagination --------------------
+@router.callback_query(F.data.startswith(f"{CB_PAGE}:"))
+async def yuri_collection_page(q: types.CallbackQuery, pool):
+    parsed = parse_cb(q.data, 2)
+    if not q.message or not parsed:
+        await q.answer()
+        return
+    owner_id, page = parsed
+
+    # На callback можно ответить только один раз, поэтому алерт — вместо пустого answer()
+    if q.from_user.id != owner_id:
+        await q.answer("Это меню не для тебя", show_alert=True)
+        return
+    await q.answer()
+
+    rendered = await _render_page(pool, q.message.chat.id, owner_id, page)
+    if rendered is None:
+        await q.message.edit_text(EMPTY_TEXT, parse_mode="HTML")
+        return
+
+    text, kb = rendered
+    await q.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
 
 
 # -------------------- open card --------------------
 @router.callback_query(F.data.startswith(f"{CB_OPEN}:"))
 async def yuri_collection_open(q: types.CallbackQuery, pool):
-    await q.answer()
-    if not q.message:
+    parsed = parse_cb(q.data, 3)
+    if not q.message or not parsed:
+        await q.answer()
         return
-
-    parts = (q.data or "").split(":")
-    if len(parts) < 6:
-        return
-
-    owner_id = int(parts[-3])
-    page = int(parts[-2])
-    card_user_id = int(parts[-1])
+    owner_id, page, card_user_id = parsed
 
     if q.from_user.id != owner_id:
         await q.answer("Это меню не для тебя", show_alert=True)
         return
+    item = await get_inventory_item(pool, q.message.chat.id, owner_id, card_user_id)
+    if item is None:
+        await q.answer("Этой карточки уже нет в коллекции", show_alert=True)
+        return
+    await q.answer()
+    copies, rarity = item
 
     await send_card_by_user_id(
         message=q.message,
@@ -243,5 +257,34 @@ async def yuri_collection_open(q: types.CallbackQuery, pool):
         chat_id=q.message.chat.id,
         target_user_id=card_user_id,
         header="Карточка из коллекции",
-        reply_markup=_kb_back(owner_id, page),
+        reply_markup=kb_card_view(owner_id, page, card_user_id, copies, rarity),
     )
+
+
+# -------------------- back to collection --------------------
+@router.callback_query(F.data.startswith(f"{CB_BACK}:"))
+async def yuri_collection_back(q: types.CallbackQuery, pool):
+    parsed = parse_cb(q.data, 2)
+    if not q.message or not parsed:
+        await q.answer()
+        return
+    owner_id, page = parsed
+
+    if q.from_user.id != owner_id:
+        await q.answer("Это меню не для тебя", show_alert=True)
+        return
+    await q.answer()
+
+    rendered = await _render_page(pool, q.message.chat.id, owner_id, page)
+    if rendered is None:
+        await q.message.answer(EMPTY_TEXT, parse_mode="HTML")
+    else:
+        text, kb = rendered
+        await q.message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+    # Карточка обычно фото — его нельзя превратить в текстовое меню через edit,
+    # поэтому присылаем страницу заново, а карточку убираем, чтобы не копились
+    try:
+        await q.message.delete()
+    except Exception:
+        logger.debug("Не удалось удалить карточку коллекции", exc_info=True)

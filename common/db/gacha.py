@@ -200,7 +200,8 @@ async def _apply_pity_update(conn, chat_id: int, user_id: int, dropped_rarity: s
             """,
             chat_id, user_id,
         )
-    elif dropped_rarity == "LEGENDARY":
+    elif dropped_rarity in ("LEGENDARY", "THE CREATOR"):
+        # THE CREATOR выше LEGENDARY — тоже закрывает гарант легендарки
         await conn.execute(
             """
             UPDATE gacha_state

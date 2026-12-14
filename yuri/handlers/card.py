@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from html import escape
 from io import BytesIO
 from aiogram import Router
 from PIL import Image
@@ -129,10 +130,10 @@ async def show_user_card(message: types.Message, pool):
 
 
     if state == "LEGACY":
-        rarity_text = f"{rarity}, LEGACY ️"
+        rarity_text = f"{rarity}, LEGACY"
         footer = (
-            "\n\n_Эта карточка больше не создаётся._\n"
-            "_Но я всё ещё её помню._"
+            "\n\n<i>Эта карточка больше не создаётся.</i>\n"
+            "<i>Но я всё ещё её помню.</i>"
         )
     else:
         rarity_text = rarity
@@ -140,12 +141,13 @@ async def show_user_card(message: types.Message, pool):
 
     header = "Твоя карточка" if yours else f"Карточка {target_name}"
 
+    # HTML + escape: в Markdown ник с «_» (some_user) ломал разметку, и карточка не отправлялась
     caption = (
-        f"*{header}*\n\n"
-        f"Редкость: *{rarity_text}*\n"
-        f"Сообщений учтено: `{messages}`\n"
-        f"Активнее, чем ~`{100 - percentile:.1f}%` участников этого чата\n\n"
-        f"_Последнее обновление: {calculated_at:%d.%m.%Y}_"
+        f"<b>{escape(header)}</b>\n\n"
+        f"Редкость: <b>{escape(str(rarity_text))}</b>\n"
+        f"Сообщений учтено: <code>{messages}</code>\n"
+        f"Активнее, чем ~<code>{100 - percentile:.1f}%</code> участников этого чата\n\n"
+        f"<i>Последнее обновление: {calculated_at:%d.%m.%Y}</i>"
         f"{footer}"
     )
 
@@ -160,33 +162,33 @@ async def show_user_card(message: types.Message, pool):
                 await message.answer_photo(
                     photo=photo,
                     caption=caption,
-                    parse_mode="Markdown",
+                    parse_mode="HTML",
                 )
             else:
                 await message.answer_photo(
                     photo=avatar_file_id,
                     caption=caption,
-                    parse_mode="Markdown",
+                    parse_mode="HTML",
                 )
 
         elif avatar_file_id:
             await message.answer_photo(
                 photo=avatar_file_id,
                 caption=caption,
-                parse_mode="Markdown",
+                parse_mode="HTML",
             )
 
         else:
             await message.answer(
                 caption,
-                parse_mode="Markdown",
+                parse_mode="HTML",
             )
 
     except Exception:
         logger.exception("Failed to send Yuri card")
         await message.answer(
             caption,
-            parse_mode="Markdown",
+            parse_mode="HTML",
         )
 
 

@@ -33,6 +33,8 @@ from .handlers.ban import router as ban_router
 from .handlers.mute import router as mute_router
 from .handlers.tga import router as tga_router
 from .handlers.tga_admin import router as tga_admin_router
+from .handlers.garem_spawns import router as garem_spawns_router
+from .handlers.adblock import router as adblock_router, admin_router as adblock_admin_router
 logger = logging.getLogger(__name__)
 
 
@@ -45,6 +47,9 @@ def register_monika_handlers(dp: Dispatcher) -> None:
     register_greetings(dp)
 
     routers: tuple[Router, ...] = (
+        garem_spawns_router,  # спавны гаремников с /claim — раньше адблока, он ловит всё от этих ботов
+        adblock_router,  # сообщения чужих ботов — до всех остальных хендлеров
+        adblock_admin_router,  # «адблок ...» в ЛС — раньше опроса, чтобы не записалось как ответ
         tga_admin_router,  # админ-команды «тга ...» раньше опроса, чтобы не записались как ответ
         tga_router,  # первым: в состоянии опроса ответы не должны уходить в другие хендлеры
         kick_router,

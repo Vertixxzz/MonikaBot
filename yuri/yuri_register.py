@@ -8,6 +8,8 @@ from .handlers.recalculate import router as recalculate_router
 from .handlers.gacha import router as gacha_router
 from .handlers.collection import router as collection_router
 from .handlers.buykey import router as buykey_router
+from .handlers.sellcard import router as sellcard_router
+from .handlers.lootboxes import router as lootboxes_router
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +25,8 @@ def register_yuri_handlers(dp: Dispatcher) -> None:
         card_router,
         recalculate_router,
         buykey_router,
+        sellcard_router,
+        lootboxes_router,
     )
 
     for r in routers:

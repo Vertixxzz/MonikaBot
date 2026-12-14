@@ -1,4 +1,5 @@
 import logging
+import os
 from aiogram import Router, types, F
 
 from common.db.cardrec import recalculate_cards_for_chat
@@ -7,10 +8,19 @@ from common.db.presence import sync_presence_for_chat
 logger = logging.getLogger(__name__)
 router = Router()
 
+# Кто может запускать пересчёт: YURI_ADMINS из .env (id через запятую).
+# cfg.py на проде правится руками, поэтому читаем .env напрямую, а если там пусто —
+# остаётся прежний захардкоженный id, чтобы после выкатки ничего не сломалось.
+_DEFAULT_RECALC_ADMINS = {8022353456}
+RECALC_ADMINS = {
+    int(x) for x in os.getenv("YURI_ADMINS", "").replace(" ", "").split(",")
+    if x.lstrip("-").isdigit()
+} or _DEFAULT_RECALC_ADMINS
+
 
 @router.message(F.text.func(lambda t: t and t.lower().startswith("юри пересчет")))
 async def recalculate_cards(message: types.Message, pool):
-    if message.from_user.id != 8022353456:
+    if message.from_user.id not in RECALC_ADMINS:
         await message.answer("Я.. я не думаю, что тебе стоит этим заниматься..")
         return
 
