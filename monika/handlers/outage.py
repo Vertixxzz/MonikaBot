@@ -275,30 +275,105 @@ def render_region(s: RegionSchedule, now: datetime | None = None) -> str:
     return "\n".join(lines + _footer_lines(s))
 
 
-def render_queue(s: RegionSchedule, wanted: str, now: datetime | None = None, view: str = "off") -> str:
-    """Одна очередь (или все её подочереди) — с тем, что происходит прямо сейчас."""
+# ---------- карточка очереди (общая для «свет» и графика на день) ----------
+
+def hm(minute: int) -> str:
+    return "24:00" if minute >= 1440 else f"{minute // 60:02d}:{minute % 60:02d}"
+
+
+def duration(minutes: int) -> str:
+    h, m = divmod(max(0, minutes), 60)
+    if h and m:
+        return f"{h} ч {m} мин"
+    return f"{h} ч" if h else f"{m} мин"
+
+
+def provider_label(region_id: str, sched: RegionSchedule) -> str:
+    """«ДТЭК» / «ЦЭК», а для облэнерго — как их называет источник («Львівська область»)."""
+    return PROVIDER_LABELS.get(REGION_PROVIDER.get(region_id, ""), "") or sched.affiliation
+
+
+def schedule_lines(q: QueueSchedule, view: str = "off") -> list[str]:
+    """Отрезки дня столбиком с длительностью + итоги — по режиму показа."""
+    lines: list[str] = []
+    segs = segments(q, view)
+    if segs:
+        for kind, iv in segs:
+            maybe = "возможно " if kind == "maybe" else ""
+            lines.append(
+                f"{SEGMENT_ICON[kind]} {maybe}{hm(iv.start_min)} – {hm(iv.end_min)} · {duration(iv.end_min - iv.start_min)}"
+            )
+    else:
+        lines.append("🔴 Сегодня света не будет" if view == "on" else "✅ Сегодня без отключений")
+
+    total_off = sum(iv.end_min - iv.start_min for iv in q.off)
+    total_on = sum(iv.end_min - iv.start_min for iv in q.on)
+    if view in ("off", "both") and total_off:
+        lines.append(f"Без света за день: <b>{duration(total_off)}</b>")
+    if view in ("on", "both") and total_on:
+        lines.append(f"Со светом за день: <b>{duration(total_on)}</b>")
+    return lines
+
+
+def _short_updated(updated: str | None, now: datetime) -> str | None:
+    """«15.12.2026 13:47» → «13:47», если это сегодня."""
+    if not updated:
+        return None
+    today = f"{now:%d.%m.%Y}"
+    return updated[len(today):].strip() if updated.startswith(today) else updated
+
+
+def render_queue(
+    s: RegionSchedule, wanted: str, now: datetime | None = None, view: str = "off",
+    place: str | None = None, region_id: str | None = None,
+) -> str:
+    """Карточка одной очереди (или всех её подочередей) — в том же стиле, что и график на день."""
     now = now or datetime.now(KYIV_TZ)
     minute = _now_minute(now)
+    label = provider_label(region_id, s) if region_id else s.affiliation
+    where = " · ".join(escape(x) for x in (place, label) if x)
+
+    notes: list[str] = []
+    if s.stale:
+        notes.append("<i>Не смогла обновить данные — показываю последние, что есть</i>")
+    elif s.source_failed:
+        notes.append("<i>Источник не смог обновить этот регион — график может быть устаревшим</i>")
 
     if not s.is_today or not s.queues:
-        return "\n".join(_header(s, now) + [NO_SCHEDULE] + _footer_lines(s))
+        return "\n".join([f"💡 <b>Очередь {escape(wanted)}</b> · {where}"] + notes + [NO_SCHEDULE])
 
     names = _match_queues(s.queues, wanted)
     if not names:
         known = ", ".join(s.queues)
         return "\n".join(
-            _header(s, now) + [f"Очереди {escape(wanted)} тут нет. Есть: <code>{escape(known)}</code>"]
+            [f"💡 <b>{where}</b>", f"Очереди {escape(wanted)} тут нет. Есть: <code>{escape(known)}</code>"]
         )
 
-    lines = _header(s, now)
-    lines.append(f"Сейчас {now:%H:%M}")
+    cards: list[str] = []
     for name in names:
         q = s.queues[name]
-        lines.append(f"\n<b>Очередь {escape(name)}</b>: {_status_text(q, minute)}")
-        lines.append(_queue_line_view(q, view))
-    if any(s.queues[n].unknown_slots for n in names):
-        lines.append("<i>Часть графика не получилось разобрать — сверьтесь с сайтом поставщика</i>")
-    return "\n".join(lines + _footer_lines(s))
+        card = [
+            f"💡 <b>Очередь {escape(name)}</b> · {where}",
+            f"Сейчас {now:%H:%M} · {_status_text(q, minute)}",
+            "",
+            *schedule_lines(q, view),
+        ]
+        if q.unknown_slots:
+            card.append("<i>Часть графика не получилось разобрать — сверься с сайтом поставщика</i>")
+        cards.append("\n".join(card))
+
+    tail: list[str] = []
+    if s.attention:
+        tail.append(f"⚠️ <i>{escape(s.attention)}</i>")
+    upd = _short_updated(s.updated, now)
+    if upd:
+        tail.append(f"<i>обновлено {escape(upd)}</i>")
+
+    parts = ["\n".join(notes)] if notes else []
+    parts += cards
+    if tail:
+        parts.append("\n".join(tail))
+    return "\n\n".join(parts)
 
 
 async def _send_long(message: Message, text: str) -> None:
@@ -551,25 +626,29 @@ async def outage_schedule(message: Message, pool):
 
     shown_provider = provider or detected
     label = f" · {_provider_label(shown_provider)}" if shown_provider and len(city.regions) > 1 else ""
-    if queue:
-        blocks: list[str] = [f"📍 <b>{escape(city.name)}</b>, очередь {escape(queue)}{label}"]
-    else:
-        # Файл региона общий на всю область — подсказываем, что ищем свою очередь в графике области
-        blocks = [f"📍 <b>{escape(city.name)}</b>{label} — график по очередям, найди свою"]
+    # Очередь — сразу карточка(и), без шапки; сводка по городу — с подсказкой «найди свою»
+    blocks: list[str] = [] if queue else [f"📍 <b>{escape(city.name)}</b>{label} — график по очередям, найди свою"]
     for region_id in regions:
         try:
             sched = await get_region(region_id)
-            blocks.append(render_queue(sched, queue, view=view) if queue else render_region(sched))
+            blocks.append(
+                render_queue(sched, queue, view=view, place=city.name, region_id=region_id)
+                if queue else render_region(sched)
+            )
         except OutageFetchError:
             blocks.append(f"💡 <b>{escape(city.name)}</b> ({region_id})\nНе смогла достать график.. попробуй чуть позже")
         except Exception:
             logger.exception("Outages: ошибка при показе %s", region_id)
             blocks.append(f"💡 <b>{escape(city.name)}</b> ({region_id})\nЧто-то пошло не так при разборе графика")
 
-    footer = "<i>Данные неофициальные (outage-data), точный график — у вашего поставщика. Время киевское</i>"
-    if not queue:
+    if queue:
+        footer = "<i>Данные неофициальные · время киевское</i>"
+    else:
         example = escape(_norm(query or city.name))
-        footer = f"Своя очередь подробно: <code>свет {example} 3.1</code>\n" + footer
+        footer = (
+            f"Своя очередь подробно: <code>свет {example} 3.1</code>\n"
+            "<i>Данные неофициальные (outage-data), точный график — у вашего поставщика. Время киевское</i>"
+        )
     if len(regions) > 1:
         footer = (
             "<i>В городе несколько поставщиков — смотри свой (написан в квитанции) "

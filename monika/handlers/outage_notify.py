@@ -48,7 +48,6 @@ from common.db.outage_prefs import (
 from common.utils.outages import KYIV_TZ, QueueSchedule, RegionSchedule, get_region
 from .outage import (
     CITIES_BY_NAME,
-    SEGMENT_ICON,
     _detect_provider,
     _match_queues,
     _norm,
@@ -56,9 +55,11 @@ from .outage import (
     _queue_line_view,
     _regions_for,
     _status_text,
-    segments,
+    duration,
+    hm,
+    provider_label,
+    schedule_lines,
 )
-from .outage_places import PROVIDER_LABELS, REGION_PROVIDER
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -156,20 +157,12 @@ TITLES: dict[EventKind, tuple[str, str]] = {
 }
 
 
-def _hm(minute: int) -> str:
-    return "24:00" if minute >= 1440 else f"{minute // 60:02d}:{minute % 60:02d}"
-
-
-def _duration(minutes: int) -> str:
-    h, m = divmod(max(0, minutes), 60)
-    if h and m:
-        return f"{h} ч {m} мин"
-    return f"{h} ч" if h else f"{m} мин"
+_hm = hm              # общие с outage.py — чтобы карточки везде выглядели одинаково
+_duration = duration
 
 
 def _provider_line(region_id: str, sched: RegionSchedule) -> str:
-    label = PROVIDER_LABELS.get(REGION_PROVIDER.get(region_id, ""), "") or sched.affiliation
-    return f"{escape(label)} · по графику"
+    return f"{escape(provider_label(region_id, sched))} · по графику"
 
 
 def render_card(ev: Event, minutes_left: int, pref: OutagePref, region_id: str, sched: RegionSchedule) -> str:
@@ -311,23 +304,7 @@ def render_schedule(
         lines.append(f"<s>Было: {escape(changed_from)}</s>")
         lines.append("Стало:")
 
-    view = pref.view
-    segs = segments(q, view)
-    if segs:
-        for kind, iv in segs:
-            maybe = "возможно " if kind == "maybe" else ""
-            lines.append(
-                f"{SEGMENT_ICON[kind]} {maybe}{_hm(iv.start_min)} – {_hm(iv.end_min)} · {_duration(iv.end_min - iv.start_min)}"
-            )
-    else:
-        lines.append("🔴 Сегодня света не будет" if view == "on" else "✅ Сегодня без отключений")
-
-    total_off = sum(iv.end_min - iv.start_min for iv in q.off)
-    total_on = sum(iv.end_min - iv.start_min for iv in q.on)
-    if view in ("off", "both") and total_off:
-        lines.append(f"Без света за день: <b>{_duration(total_off)}</b>")
-    if view in ("on", "both") and total_on:
-        lines.append(f"Со светом за день: <b>{_duration(total_on)}</b>")
+    lines += schedule_lines(q, pref.view)  # те же строки, что и в ответе на «свет»
 
     lines.append(f"Сейчас: {_status_text(q, now.hour * 60 + now.minute)}")
     lines.append(f"📋 {_provider_line(region_id, sched)}")
