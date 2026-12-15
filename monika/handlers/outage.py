@@ -181,6 +181,29 @@ def _queue_line(q: QueueSchedule) -> str:
     return " · ".join(parts)
 
 
+SEGMENT_ICON = {"on": "🟢", "off": "🔴", "maybe": "🟡"}
+VIEW_KINDS = {"off": ("off", "maybe"), "on": ("on",), "both": ("on", "off", "maybe")}
+
+
+def segments(q: QueueSchedule, view: str = "off") -> list[tuple[str, "Interval"]]:
+    """Отрезки дня для режима показа, по порядку: [("on", 00:00–06:00), ("off", 06:00–08:30), …]."""
+    kinds = VIEW_KINDS.get(view, VIEW_KINDS["off"])
+    segs = [("off", iv) for iv in q.off] + [("maybe", iv) for iv in q.maybe] + [("on", iv) for iv in q.on]
+    return sorted((s for s in segs if s[0] in kinds), key=lambda s: s[1].start_min)
+
+
+def _queue_line_view(q: QueueSchedule, view: str = "off") -> str:
+    """Строка очереди в выбранном режиме. «off» — как раньше (🔴 …, 🟡 возможно …)."""
+    if view not in ("on", "both"):
+        return _queue_line(q)
+    segs = segments(q, view)
+    if not segs:
+        return "🔴 сегодня света не будет" if view == "on" else "❔ по графику непонятно"
+    if view == "on" and len(segs) == 1 and segs[0][1].start_min == 0 and segs[0][1].end_min >= 1440:
+        return "🟢 свет весь день"
+    return ", ".join(f"{SEGMENT_ICON[kind]} {iv.fmt()}" for kind, iv in segs)
+
+
 def _hm(minute: int) -> str:
     return f"{minute // 60:02d}:{minute % 60:02d}"
 
@@ -252,7 +275,7 @@ def render_region(s: RegionSchedule, now: datetime | None = None) -> str:
     return "\n".join(lines + _footer_lines(s))
 
 
-def render_queue(s: RegionSchedule, wanted: str, now: datetime | None = None) -> str:
+def render_queue(s: RegionSchedule, wanted: str, now: datetime | None = None, view: str = "off") -> str:
     """Одна очередь (или все её подочереди) — с тем, что происходит прямо сейчас."""
     now = now or datetime.now(KYIV_TZ)
     minute = _now_minute(now)
@@ -272,7 +295,7 @@ def render_queue(s: RegionSchedule, wanted: str, now: datetime | None = None) ->
     for name in names:
         q = s.queues[name]
         lines.append(f"\n<b>Очередь {escape(name)}</b>: {_status_text(q, minute)}")
-        lines.append(_queue_line(q))
+        lines.append(_queue_line_view(q, view))
     if any(s.queues[n].unknown_slots for n in names):
         lines.append("<i>Часть графика не получилось разобрать — сверьтесь с сайтом поставщика</i>")
     return "\n".join(lines + _footer_lines(s))
@@ -318,31 +341,60 @@ UNKNOWN_PLACE_HINT = (
 )
 
 HELP_TEXT = (
-    "💡 <b>Графики отключений света</b>\n\n"
-    "<b>Посмотреть</b>\n"
-    "<code>свет днепр</code> — все очереди города на сегодня\n"
-    "<code>свет днепр 3.1</code> — одна очередь: есть ли свет сейчас и когда изменится\n"
-    "<code>свет днепр 3</code> — все подочереди 3.x\n"
-    "<code>свет днепр 3.1 цэк</code> — только нужный поставщик (<code>дтэк</code> или <code>цэк</code>), "
-    "если в городе их несколько\n"
-    "Можно по-украински (<code>світло дніпро</code>, <code>графік київ</code>), "
-    "по области (<code>свет львівщина</code>) и по крупным городам (<code>свет кривой рог</code>)\n\n"
-    "<b>Запомнить свою очередь</b> — лучше в личке со мной\n"
-    "<code>моника мой свет днепр 3.1</code> — запомнить (можно с поставщиком: <code>… 3.1 цэк</code>)\n"
-    "<code>свет</code> — дальше хватит одного слова\n"
-    "<code>моника мой свет</code> — что я запомнила\n"
-    "<code>моника забудь мой свет</code> — забыть\n\n"
-    "<b>Напоминания в личку</b> — сначала запомни свою очередь (см. выше)\n"
+    "💡 <b>Графики отключений света</b>\n"
+    "Показываю графики отключений по Украине и могу сама о них напоминать.\n\n"
+
+    "🧭 <b>С чего начать</b>\n"
+    "1. Узнай свою очередь (подгруппу) — она вида «3.1» и указана на сайте, в приложении "
+    "или боте твоего поставщика (ДТЭК, облэнерго) по твоему адресу.\n"
+    "2. Скажи её мне в личке: <code>моника мой свет днепр 3.1</code>\n"
+    "3. Дальше хватит одного слова <code>свет</code>. А ещё можно включить напоминания и график на день — ниже.\n\n"
+
+    "🔎 <b>Посмотреть график</b>\n"
+    "<code>свет днепр</code> — все очереди города на сегодня. Очереди с одинаковым графиком — "
+    "в одной строке, а где света нет прямо сейчас, я помечаю.\n"
+    "<code>свет днепр 3.1</code> — одна очередь: есть ли свет сейчас и когда это изменится.\n"
+    "<code>свет днепр 3</code> — все подочереди сразу (3.1, 3.2…).\n"
+    "Понимаю по-украински (<code>світло дніпро</code>, <code>графік київ</code>), области "
+    "(<code>свет львівщина</code>) и крупные города (<code>свет кривой рог</code>) — "
+    "у города показываю график его области.\n"
+    "🔴 света нет · 🟡 возможное отключение (может и не случиться) · 🟢 свет есть\n\n"
+
+    "🏢 <b>Если в городе два поставщика</b> (пока это Днепр: ДТЭК и ЦЭК)\n"
+    "Твой поставщик написан в квитанции. Допиши его в конце: <code>свет днепр 3.1 цэк</code> "
+    "(или <code>дтэк</code>). Если номер очереди есть только у одного из них — например, 15.1 "
+    "бывает только у ДТЭК, — я пойму сама.\n\n"
+
+    "📌 <b>Моя очередь</b>\n"
+    "<code>моника мой свет днепр 3.1</code> — запомнить (с поставщиком: <code>… 3.1 цэк</code>)\n"
+    "<code>свет</code> — показать твою очередь\n"
+    "<code>моника мой свет</code> — что я помню и что у тебя включено\n"
+    "<code>моника забудь мой свет</code> — забыть всё\n"
+    "Лучше сохранять в личке: если напишешь в общем чате, я удалю команду, чтобы никто не видел твой район.\n\n"
+
+    "🔔 <b>Напоминания</b> (приходят в личку)\n"
     "<code>моника напоминай свет</code> — за 30 минут до отключения и до того, как дадут свет\n"
-    "<code>моника напоминай свет за 15</code> — за сколько минут предупреждать (5–180)\n"
+    "<code>моника напоминай свет за 15</code> — своё время, от 5 до 180 минут\n"
     "<code>моника не напоминай свет</code> — выключить\n"
-    "<code>моника комментируй свет</code> / <code>моника не комментируй свет</code> — "
-    "добавлять ли пару слов от меня (по умолчанию нет)\n"
-    "Ночью, с 23:00 до 07:00, напоминания приходят беззвучно\n\n"
-    "<i>Свою очередь можно узнать на сайте или в боте вашего поставщика (ДТЭК, облэнерго). "
-    "Данные неофициальные, время киевское.\n"
-    "Если я не реагирую на какой-то город — значит, его просто нет в моём списке. "
-    "Попробуй ближайший областной центр или область</i>"
+    "Отключение ровно в 00:00 заранее не предупрежу: график на новый день появляется только после полуночи.\n\n"
+
+    "📋 <b>График на день</b> (приходит в личку)\n"
+    "<code>моника присылай график</code> — каждое утро в 07:00 (или позже, если график ещё не опубликовали), "
+    "и сразу, если он поменяется: пришлю, что было и что стало\n"
+    "<code>моника не присылай график</code> — выключить\n\n"
+
+    "🎨 <b>Настройки</b>\n"
+    "<code>моника показывай отключения</code> / <code>свет</code> / <code>всё</code> — что показывать "
+    "в твоём графике: только 🔴, только 🟢 или весь день по порядку\n"
+    "<code>моника комментируй свет</code> / <code>моника не комментируй свет</code> — добавлять ли "
+    "пару слов от меня (по умолчанию нет)\n"
+    "С 23:00 до 07:00 всё приходит беззвучно.\n\n"
+
+    "ℹ️ <i>Данные неофициальные: я беру их из открытого проекта, который собирает графики поставщиков. "
+    "Они обновляются примерно раз в 10 минут, поэтому об изменениях я могу узнать чуть позже канала "
+    "вашего облэнерго. Точный график — у поставщика. Время киевское.\n"
+    "Если я не реагирую на какой-то город — его просто нет в моём списке. "
+    "Попробуй ближайший областной центр или область.</i>"
 )
 
 
@@ -381,8 +433,16 @@ async def outage_save(message: Message, pool):
                 if pref.notify
                 else "🔕 Напоминания выключены · включить: <code>моника напоминай свет</code>"
             )
+            digest = (
+                "📋 Присылаю график утром и при изменениях · выключить: <code>моника не присылай график</code>"
+                if pref.digest
+                else "📋 График сам не присылаю · включить: <code>моника присылай график</code>"
+            )
+            view_name = {"off": "🔴 отключения", "on": "🟢 когда свет есть", "both": "🟢🔴 весь день"}.get(pref.view, "🔴 отключения")
+            view_line = f"👁 Показываю: {view_name} · поменять: <code>моника показывай отключения / свет / всё</code>"
             await message.reply(
-                f"Я помню: <b>{what}</b>. Посмотреть — просто <code>свет</code>\n{bell}", parse_mode="HTML"
+                f"Я помню: <b>{what}</b>. Посмотреть — просто <code>свет</code>\n{bell}\n{digest}\n{view_line}",
+                parse_mode="HTML",
             )
         return
 
@@ -400,6 +460,16 @@ async def outage_save(message: Message, pool):
         auto_detected = provider is not None
     if len(_regions_for(city, provider)) == 1 and provider is None:
         provider = REGION_PROVIDER.get(city.regions[0])  # у места один поставщик — запомним, если он известен
+
+    # «днепр 15» при единственной подочереди 15.1 — сохраняем точную, иначе напоминания её не примут
+    regions = _regions_for(city, provider)
+    if queue and "." not in queue and len(regions) == 1:
+        try:
+            names = _match_queues((await get_region(regions[0])).queues, queue)
+            if len(names) == 1:
+                queue = names[0]
+        except Exception:
+            logger.info("Outages: не удалось уточнить очередь %s для %s", queue, city.name)
 
     await set_pref(pool, user_id, city.name, queue, provider)
 
@@ -437,8 +507,11 @@ async def outage_schedule(message: Message, pool):
     parsed = _parse(message.text)
     query, city, queue, provider = parsed.raw, parsed.city, parsed.queue, parsed.provider
 
+    # Режим показа («показывай свет / всё») — личная настройка, если человек её сохранял
+    pref = await get_pref(pool, message.from_user.id) if (query is None or queue) else None
+    view = pref.view if pref else "off"
+
     if query is None:  # голое «свет» / «моника свет» — по сохранённой очереди
-        pref = await get_pref(pool, message.from_user.id)
         if pref is not None:
             city = CITIES_BY_NAME.get(pref.place)
             queue, provider = pref.queue, pref.provider
@@ -486,7 +559,7 @@ async def outage_schedule(message: Message, pool):
     for region_id in regions:
         try:
             sched = await get_region(region_id)
-            blocks.append(render_queue(sched, queue) if queue else render_region(sched))
+            blocks.append(render_queue(sched, queue, view=view) if queue else render_region(sched))
         except OutageFetchError:
             blocks.append(f"💡 <b>{escape(city.name)}</b> ({region_id})\nНе смогла достать график.. попробуй чуть позже")
         except Exception:

@@ -74,6 +74,7 @@ class QueueSchedule:
     maybe: tuple[Interval, ...]
     unknown_slots: int = 0  # значения, которых мы не знаем (формат источника поменялся?)
     halves: tuple[HalfState | None, ...] = ()  # 48 получасов дня: on / off / maybe / None
+    on: tuple[Interval, ...] = ()  # когда свет есть (для режимов «показывай свет / всё»)
 
     def status_at(self, minute: int) -> tuple[HalfState | None, int | None, HalfState | None]:
         """(что сейчас, когда изменится в минутах от полуночи или None, на что изменится)."""
@@ -128,7 +129,8 @@ def parse_slots(slots: dict[str, str]) -> QueueSchedule:
         return tuple(out)
 
     return QueueSchedule(
-        off=intervals("off"), maybe=intervals("maybe"), unknown_slots=unknown, halves=tuple(halves)
+        off=intervals("off"), maybe=intervals("maybe"), unknown_slots=unknown, halves=tuple(halves),
+        on=intervals("on"),
     )
 
 

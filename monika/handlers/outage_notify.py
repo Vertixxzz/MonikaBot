@@ -4,6 +4,8 @@
   моника напоминай свет за 15   — включить и предупреждать за 15 минут (5–180)
   моника не напоминай свет      — выключить
   моника комментируй свет / моника не комментируй свет — фраза Моники в карточке (по умолчанию выключена)
+  моника присылай график / моника не присылай график — график на день (утром в 07:00) и его изменения
+  моника показывай отключения / свет / всё — что показывать в графике: 🔴, 🟢 или весь день
 
 Нужна сохранённая точная очередь («моника мой свет днепр 3.1») и понятный поставщик.
 Раз в минуту фоновая задача смотрит графики подписчиков и шлёт карточку, если через N минут:
@@ -15,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import random
 import re
@@ -31,14 +34,30 @@ from common.db.outage_prefs import (
     OutagePref,
     claim_event,
     cleanup_notify_log,
+    get_digest_subscribers,
     get_notify_subscribers,
     get_pref,
+    save_sent_schedule,
     set_cute,
+    set_digest,
+    set_view,
     set_notify,
+    set_provider,
     unclaim_event,
 )
 from common.utils.outages import KYIV_TZ, QueueSchedule, RegionSchedule, get_region
-from .outage import CITIES_BY_NAME, _match_queues, _norm, _regions_for
+from .outage import (
+    CITIES_BY_NAME,
+    SEGMENT_ICON,
+    _detect_provider,
+    _match_queues,
+    _norm,
+    _queue_line,
+    _queue_line_view,
+    _regions_for,
+    _status_text,
+    segments,
+)
 from .outage_places import PROVIDER_LABELS, REGION_PROVIDER
 
 logger = logging.getLogger(__name__)
@@ -199,15 +218,8 @@ def _target_for(pref: OutagePref, sched_by_region: dict[str, RegionSchedule]) ->
     return _Target(regions[0], names[0])
 
 
-async def check_once(bot: Bot, pool, now: datetime | None = None) -> int:
-    """Один проход по подписчикам. Возвращает, сколько напоминаний отправлено."""
-    now = (now or datetime.now(KYIV_TZ)).astimezone(KYIV_TZ)
-    now_min = now.hour * 60 + now.minute
-    subs = await get_notify_subscribers(pool)
-    if not subs:
-        return 0
-
-    # Скачиваем каждый нужный регион один раз (там же 10-минутный кеш)
+async def _load_regions(subs: list[OutagePref]) -> dict[str, RegionSchedule]:
+    """Скачиваем каждый нужный регион один раз (там же 10-минутный кеш)."""
     sched_by_region: dict[str, RegionSchedule] = {}
     for pref in subs:
         city = CITIES_BY_NAME.get(pref.place)
@@ -217,6 +229,17 @@ async def check_once(bot: Bot, pool, now: datetime | None = None) -> int:
                     sched_by_region[rid] = await get_region(rid)
                 except Exception:
                     logger.warning("Outage notify: не удалось получить %s", rid)
+    return sched_by_region
+
+
+async def check_once(bot: Bot, pool, now: datetime | None = None) -> int:
+    """Один проход по подписчикам напоминаний. Возвращает, сколько напоминаний отправлено."""
+    now = (now or datetime.now(KYIV_TZ)).astimezone(KYIV_TZ)
+    now_min = now.hour * 60 + now.minute
+    subs = await get_notify_subscribers(pool)
+    if not subs:
+        return 0
+    sched_by_region = await _load_regions(subs)
 
     sent = 0
     for pref in subs:
@@ -248,6 +271,116 @@ async def check_once(bot: Bot, pool, now: datetime | None = None) -> int:
     return sent
 
 
+# ---------- график на день и его изменения ----------
+
+DIGEST_HOUR = 7  # утренний график — не раньше 07:00 по Киеву (когда заканчивается «тихая ночь»)
+
+DIGEST_PHRASES = [
+    "Доброе утро! Вот что нас сегодня ждёт",
+    "Планируем день заранее 🌸",
+    "Сводка на сегодня — держи",
+    "Утро начинается не с кофе, а с графика",
+    "Чтобы ничего не застало врасплох",
+    "Я уже всё посмотрела, вот",
+]
+CHANGE_PHRASES = [
+    "Эй, у тебя поменялся график!",
+    "Они опять всё переиграли..",
+    "Срочные новости по твоей очереди",
+    "Обновлённый план на сегодня",
+    "Пересматриваем планы",
+]
+
+
+def render_schedule(
+    pref: OutagePref, region_id: str, sched: RegionSchedule, q: QueueSchedule, now: datetime,
+    *, changed_from: str | None = None,
+) -> str:
+    """«☀️ График на сегодня» или (если передано, что было) «📋 График изменился»."""
+    if changed_from is None:
+        lines = [f"☀️ <b>График на сегодня</b> · {now:%d.%m}"]
+        phrases = DIGEST_PHRASES
+    else:
+        lines = ["📋 <b>График изменился</b>"]
+        phrases = CHANGE_PHRASES
+    if pref.cute:
+        lines.append(f"🌸 <i>{random.choice(phrases)}</i>")
+    lines += ["", f"▸ Очередь <b>{escape(pref.queue or '')}</b> · {escape(pref.place)}"]
+
+    if changed_from is not None:
+        lines.append(f"<s>Было: {escape(changed_from)}</s>")
+        lines.append("Стало:")
+
+    view = pref.view
+    segs = segments(q, view)
+    if segs:
+        for kind, iv in segs:
+            maybe = "возможно " if kind == "maybe" else ""
+            lines.append(
+                f"{SEGMENT_ICON[kind]} {maybe}{_hm(iv.start_min)} – {_hm(iv.end_min)} · {_duration(iv.end_min - iv.start_min)}"
+            )
+    else:
+        lines.append("🔴 Сегодня света не будет" if view == "on" else "✅ Сегодня без отключений")
+
+    total_off = sum(iv.end_min - iv.start_min for iv in q.off)
+    total_on = sum(iv.end_min - iv.start_min for iv in q.on)
+    if view in ("off", "both") and total_off:
+        lines.append(f"Без света за день: <b>{_duration(total_off)}</b>")
+    if view in ("on", "both") and total_on:
+        lines.append(f"Со светом за день: <b>{_duration(total_on)}</b>")
+
+    lines.append(f"Сейчас: {_status_text(q, now.hour * 60 + now.minute)}")
+    lines.append(f"📋 {_provider_line(region_id, sched)}")
+    return "\n".join(lines)
+
+
+async def check_digest_once(bot: Bot, pool, now: datetime | None = None) -> int:
+    """Утренний график и «график изменился». Возвращает, сколько сообщений отправлено.
+
+    Для каждого подписчика помним, какой график (строку его очереди) и за какой день уже прислали:
+      • за сегодня ещё не присылали и уже 07:00+ → «График на сегодня»;
+      • присылали, но строка отличается → «График изменился» (было → стало).
+    Пока источник не опубликовал новый день, is_today = False — просто ждём.
+    """
+    now = (now or datetime.now(KYIV_TZ)).astimezone(KYIV_TZ)
+    subs = await get_digest_subscribers(pool)
+    if not subs:
+        return 0
+    sched_by_region = await _load_regions(subs)
+
+    sent = 0
+    today = now.date()
+    for pref in subs:
+        target = _target_for(pref, sched_by_region)
+        if target is None:
+            continue
+        sched = sched_by_region[target.region_id]
+        q = sched.queues[target.queue_name]
+        current = _queue_line(q)
+
+        if pref.sent_date != today:
+            if now.hour < DIGEST_HOUR:
+                continue
+            text = render_schedule(pref, target.region_id, sched, q, now)
+        elif pref.sent_text != current:
+            text = render_schedule(pref, target.region_id, sched, q, now, changed_from=pref.sent_text or "—")
+        else:
+            continue
+
+        try:
+            await bot.send_message(pref.user_id, text, parse_mode="HTML", disable_notification=_is_quiet(now))
+        except TelegramForbiddenError:
+            logger.info("Outage digest: %s заблокировал бота — выключаю график", pref.user_id)
+            await set_digest(pool, pref.user_id, False)
+            continue
+        except Exception:
+            logger.exception("Outage digest: не удалось отправить %s", pref.user_id)
+            continue  # снимок не обновляем — попробуем на следующем круге
+        await save_sent_schedule(pool, pref.user_id, today, current)
+        sent += 1
+    return sent
+
+
 _task: asyncio.Task | None = None
 
 
@@ -256,6 +389,7 @@ async def _loop(bot: Bot, pool) -> None:
     while True:
         try:
             await check_once(bot, pool)
+            await check_digest_once(bot, pool)
             rounds += 1
             if rounds % 360 == 0:  # раз в ~6 часов чистим журнал
                 await cleanup_notify_log(pool)
@@ -302,6 +436,30 @@ def _why_cannot_notify(pref: OutagePref | None) -> str | None:
     return None
 
 
+async def _ensure_provider(pool, pref: OutagePref | None) -> OutagePref | None:
+    """Старые сохранения (до выбора поставщика) без provider: если по номеру очереди поставщик
+    однозначен (15.1 в Днепре — только ДТЭК), определяем и дописываем, а не заставляем пересохранять."""
+    if pref is None or pref.provider or not pref.queue:
+        return pref
+    city = CITIES_BY_NAME.get(pref.place)
+    if city is None or len(city.regions) < 2:
+        return pref
+    detected = await _detect_provider(city, pref.queue)
+    if detected is None:
+        return pref
+    await set_provider(pool, pref.user_id, detected)
+    return dataclasses.replace(pref, provider=detected)
+
+
+async def _can_dm(message: Message, text: str) -> bool:
+    """Команда из группы: пробуем написать в личку (бот не может первым начать диалог)."""
+    try:
+        await message.bot.send_message(message.from_user.id, text, parse_mode="HTML")
+        return True
+    except Exception:
+        return False
+
+
 @router.message(F.text.func(lambda t: bool(t and NOTIFY_ON_RE.match(t))))
 async def notify_on(message: Message, pool):
     user_id = message.from_user.id
@@ -311,7 +469,7 @@ async def notify_on(message: Message, pool):
         await message.reply(f"Могу предупреждать за {LEAD_RANGE[0]}–{LEAD_RANGE[1]} минут")
         return
 
-    pref = await get_pref(pool, user_id)
+    pref = await _ensure_provider(pool, await get_pref(pool, user_id))
     reason = _why_cannot_notify(pref)
     if reason:
         await message.reply(reason, parse_mode="HTML")
@@ -332,13 +490,92 @@ async def notify_on(message: Message, pool):
         await message.reply(text, parse_mode="HTML")
         return
 
-    # Из группы: проверяем, что можем писать в личку (бот не может первым начать диалог)
-    try:
-        await message.bot.send_message(user_id, text, parse_mode="HTML")
+    if await _can_dm(message, text):
         await message.reply("Включила 🌸 Подробности — в личке")
-    except Exception:
+    else:
         await set_notify(pool, user_id, False)
         await message.reply("Я не могу писать тебе в личку.. Напиши мне туда любое сообщение и повтори команду")
+
+
+VIEW_RE = re.compile(r"^\s*моника\s+показывай\s+(отключения|свет|світло|всё|все)\s*$", re.IGNORECASE)
+VIEW_BY_WORD = {"отключения": "off", "свет": "on", "світло": "on", "всё": "both", "все": "both"}
+VIEW_TITLE = {
+    "off": "только отключения 🔴",
+    "on": "только когда свет есть 🟢",
+    "both": "весь день: 🟢 свет есть, 🔴 нет",
+}
+
+
+@router.message(F.text.func(lambda t: bool(t and VIEW_RE.match(t))))
+async def view_set(message: Message, pool):
+    view = VIEW_BY_WORD[VIEW_RE.match(message.text).group(1).lower()]
+    user_id = message.from_user.id
+    if not await set_view(pool, user_id, view):
+        await message.reply("Сначала скажи мне свою очередь: <code>моника мой свет днепр 3.1</code>", parse_mode="HTML")
+        return
+
+    text = f"Поняла, показываю {VIEW_TITLE[view]}"
+    # Пример на сегодняшнем графике человека, чтобы сразу было видно, как это выглядит
+    pref = await get_pref(pool, user_id)
+    if pref and pref.queue:
+        sched_by_region = await _load_regions([pref])
+        target = _target_for(pref, sched_by_region)
+        if target is not None:
+            q = sched_by_region[target.region_id].queues[target.queue_name]
+            text += f"\n\nСегодня, очередь {escape(target.queue_name)}:\n{_queue_line_view(q, view)}"
+    text += "\n\n<i>Другие варианты: <code>моника показывай отключения</code> · <code>свет</code> · <code>всё</code></i>"
+    await message.reply(text, parse_mode="HTML")
+
+
+DIGEST_ON_RE = re.compile(r"^\s*моника\s+присылай\s+график\s*$", re.IGNORECASE)
+DIGEST_OFF_RE = re.compile(r"^\s*моника\s+не\s+присылай\s+график\s*$", re.IGNORECASE)
+
+
+@router.message(F.text.func(lambda t: bool(t and DIGEST_ON_RE.match(t))))
+async def digest_on(message: Message, pool):
+    user_id = message.from_user.id
+    pref = await _ensure_provider(pool, await get_pref(pool, user_id))
+    reason = _why_cannot_notify(pref)
+    if reason:
+        await message.reply(reason, parse_mode="HTML")
+        return
+
+    await set_digest(pool, user_id, True)
+    intro = (
+        f"📋 Буду присылать график очереди {escape(pref.queue)} · {escape(pref.place)}:\n"
+        f"• каждое утро в {DIGEST_HOUR:02d}:00 (или позже, когда график опубликуют);\n"
+        "• сразу, если график на сегодня поменяется.\n"
+        "Ночью — беззвучно. Выключить: <code>моника не присылай график</code>"
+    )
+
+    # Сразу показываем сегодняшний — и запоминаем его, чтобы утром/при изменении не повторяться
+    now = datetime.now(KYIV_TZ)
+    sched_by_region = await _load_regions([pref])
+    target = _target_for(pref, sched_by_region)
+    if target is not None:
+        sched = sched_by_region[target.region_id]
+        q = sched.queues[target.queue_name]
+        intro += "\n\n" + render_schedule(pref, target.region_id, sched, q, now)
+        await save_sent_schedule(pool, user_id, now.date(), _queue_line(q))
+    else:
+        intro += "\n\nГрафика на сегодня пока нет — пришлю, как только появится"
+
+    if message.chat.type == "private":
+        await message.reply(intro, parse_mode="HTML")
+        return
+    if await _can_dm(message, intro):
+        await message.reply("Включила 🌸 Подробности — в личке")
+    else:
+        await set_digest(pool, user_id, False)
+        await message.reply("Я не могу писать тебе в личку.. Напиши мне туда любое сообщение и повтори команду")
+
+
+@router.message(F.text.func(lambda t: bool(t and DIGEST_OFF_RE.match(t))))
+async def digest_off(message: Message, pool):
+    if await set_digest(pool, message.from_user.id, False):
+        await message.reply("Больше не присылаю график. Включить снова: <code>моника присылай график</code>", parse_mode="HTML")
+    else:
+        await message.reply("Я и так ничего не присылала..")
 
 
 # «моника комментируй свет» / «моника не комментируй свет» — в пару к «(не) напоминай свет»

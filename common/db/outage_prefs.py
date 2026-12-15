@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 
 from asyncpg import Pool
 
@@ -17,6 +18,10 @@ class OutagePref:
     lead_min: int = 30     # за сколько минут предупреждать
     user_id: int = 0
     cute: bool = False     # милая фраза Моники в напоминании (по умолчанию — сухая карточка)
+    digest: bool = False   # присылать график на день и его изменения
+    sent_date: date | None = None  # за какой день последний раз присылали график
+    sent_text: str | None = None   # какой график тогда прислали (строка очереди) — для «было → стало»
+    view: str = "off"      # что показывать: «off» — отключения, «on» — когда свет есть, «both» — всё
 
 
 async def ensure_outage_prefs_table(pool: Pool) -> None:
@@ -37,6 +42,10 @@ async def ensure_outage_prefs_table(pool: Pool) -> None:
             ALTER TABLE outage_prefs ADD COLUMN IF NOT EXISTS notify   BOOLEAN NOT NULL DEFAULT FALSE;
             ALTER TABLE outage_prefs ADD COLUMN IF NOT EXISTS lead_min SMALLINT NOT NULL DEFAULT 30;
             ALTER TABLE outage_prefs ADD COLUMN IF NOT EXISTS cute     BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE outage_prefs ADD COLUMN IF NOT EXISTS digest    BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE outage_prefs ADD COLUMN IF NOT EXISTS sent_date DATE;
+            ALTER TABLE outage_prefs ADD COLUMN IF NOT EXISTS sent_text TEXT;
+            ALTER TABLE outage_prefs ADD COLUMN IF NOT EXISTS view_mode TEXT NOT NULL DEFAULT 'off';
 
             -- какие напоминания уже отправлены: не дублировать после перезапуска бота
             CREATE TABLE IF NOT EXISTS outage_notify_log (
@@ -61,8 +70,62 @@ def _row_to_pref(row) -> OutagePref:
     return OutagePref(
         place=row["place"], queue=row["queue"], provider=row["provider"],
         notify=row["notify"], lead_min=int(row["lead_min"]), user_id=int(row["user_id"]),
-        cute=bool(row["cute"]),
+        cute=bool(row["cute"]), digest=bool(row["digest"]),
+        sent_date=row["sent_date"], sent_text=row["sent_text"], view=row["view_mode"] or "off",
     )
+
+
+VIEWS = ("off", "on", "both")
+
+
+async def set_view(pool: Pool, user_id: int, view: str) -> bool:
+    """Режим показа графика. False — у человека нет сохранённой очереди."""
+    if view not in VIEWS:
+        raise ValueError(view)
+    await ensure_outage_prefs_table(pool)
+    async with pool.acquire() as conn:
+        res = await conn.execute(
+            "UPDATE outage_prefs SET view_mode = $2, updated_at = NOW() WHERE user_id = $1", user_id, view
+        )
+    return res.endswith(" 1")
+
+
+async def set_digest(pool: Pool, user_id: int, on: bool) -> bool:
+    """Вкл/выкл ежедневный график и изменения. При выключении забываем снимок."""
+    await ensure_outage_prefs_table(pool)
+    async with pool.acquire() as conn:
+        res = await conn.execute(
+            """
+            UPDATE outage_prefs
+            SET digest = $2,
+                sent_date = CASE WHEN $2 THEN sent_date ELSE NULL END,
+                sent_text = CASE WHEN $2 THEN sent_text ELSE NULL END,
+                updated_at = NOW()
+            WHERE user_id = $1
+            """,
+            user_id, on,
+        )
+    return res.endswith(" 1")
+
+
+async def get_digest_subscribers(pool: Pool) -> list[OutagePref]:
+    await ensure_outage_prefs_table(pool)
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM outage_prefs WHERE digest AND queue IS NOT NULL")
+    return [_row_to_pref(r) for r in rows]
+
+
+async def save_sent_schedule(pool: Pool, user_id: int, day: date, text: str) -> None:
+    """Запоминаем, какой график человеку уже отправили — следующее отличие будет «изменением»."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE outage_prefs SET sent_date = $2, sent_text = $3 WHERE user_id = $1", user_id, day, text
+        )
+
+
+async def set_provider(pool: Pool, user_id: int, provider: str | None) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE outage_prefs SET provider = $2 WHERE user_id = $1", user_id, provider)
 
 
 async def set_cute(pool: Pool, user_id: int, on: bool) -> bool:
@@ -135,7 +198,9 @@ async def set_pref(pool: Pool, user_id: int, place: str, queue: str | None, prov
             VALUES ($1, $2, $3, $4, NOW())
             ON CONFLICT (user_id) DO UPDATE SET
                 place = EXCLUDED.place, queue = EXCLUDED.queue,
-                provider = EXCLUDED.provider, updated_at = NOW()
+                provider = EXCLUDED.provider, updated_at = NOW(),
+                -- сменили очередь — прошлый отправленный график к ней не относится
+                sent_date = NULL, sent_text = NULL
             """,
             user_id, place, queue, provider,
         )
