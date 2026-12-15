@@ -37,6 +37,7 @@ from .handlers.tga_vote import router as tga_vote_router, register_vote_deeplink
 from .handlers.garem_spawns import router as garem_spawns_router
 from .handlers.adblock import router as adblock_router, admin_router as adblock_admin_router
 from .handlers.outage import router as outage_router
+from .handlers.outage_notify import router as outage_notify_router
 logger = logging.getLogger(__name__)
 
 
@@ -58,6 +59,7 @@ def register_monika_handlers(dp: Dispatcher) -> None:
         tga_vote_router,  # до опроса: «моника голосование» не должна записаться как номинант
         tga_router,  # первым: в состоянии опроса ответы не должны уходить в другие хендлеры
         outage_router,  # «свет/график <город>» — графики отключений
+        outage_notify_router,  # «моника (не) напоминай свет» — напоминания в личку
         kick_router,
         ban_router,
         mute_router,

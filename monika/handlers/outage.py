@@ -31,7 +31,7 @@ from common.utils.outages import (
     RegionSchedule,
     get_region,
 )
-from .outage_places import PLACES
+from .outage_places import PLACES, PROVIDER_ALIASES, PROVIDER_LABELS, REGION_PROVIDER
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -81,20 +81,30 @@ class Query:
     raw: str | None         # что написали после «свет»
     city: City | None
     queue: str | None       # «3.1» или «3» (тогда — все 3.x)
+    provider: str | None = None  # «dtek» / «cek», если указали явно
 
 
-def _resolve(raw: str | None) -> tuple[City | None, str | None]:
-    """«днепр» → (Днепр, None); «днепр 3.1» → (Днепр, «3.1»); незнакомое → (None, None)."""
+def _resolve(raw: str | None) -> tuple[City | None, str | None, str | None]:
+    """«днепр» → (Днепр, None, None); «днепр 3.1 цэк» → (Днепр, «3.1», «cek»); незнакомое → (None, None, None).
+
+    Поставщик — отдельное слово в любом месте фразы: «днепр цэк 3.1» тоже работает.
+    """
     if not raw:
-        return None, None
-    q = _norm(raw)
+        return None, None, None
+    words, provider = [], None
+    for w in _norm(raw).split():
+        if w in PROVIDER_ALIASES and provider is None:
+            provider = PROVIDER_ALIASES[w]
+        else:
+            words.append(w)
+    q = " ".join(words)
     city = CITIES.get(q)
     if city is not None:
-        return city, None
+        return city, None, provider
     qm = QUEUE_TAIL_RE.match(q)
     if qm and qm.group(1) in CITIES:
-        return CITIES[qm.group(1)], qm.group(2).replace(",", ".")
-    return None, None
+        return CITIES[qm.group(1)], qm.group(2).replace(",", "."), provider
+    return None, None, None
 
 
 def _parse(text: str | None) -> Query | None:
@@ -102,8 +112,36 @@ def _parse(text: str | None) -> Query | None:
     if not m:
         return None
     raw = (m.group(3) or "").strip() or None
-    city, queue = _resolve(raw)
-    return Query(bool(m.group(1)), raw, city, queue)
+    city, queue, provider = _resolve(raw)
+    return Query(bool(m.group(1)), raw, city, queue, provider)
+
+
+def _provider_label(provider: str | None) -> str:
+    return PROVIDER_LABELS.get(provider or "", "")
+
+
+def _regions_for(city: City, provider: str | None) -> list[str]:
+    """Файлы регионов места с учётом выбранного поставщика (пусто — у места нет такого поставщика)."""
+    if provider is None:
+        return list(city.regions)
+    return [r for r in city.regions if REGION_PROVIDER.get(r) == provider]
+
+
+async def _detect_provider(city: City, queue: str) -> str | None:
+    """Если номер очереди есть только у одного поставщика места — это он (15.1 в Днепре — только ДТЭК)."""
+    if len(city.regions) < 2:
+        return None
+    having = []
+    for region_id in city.regions:
+        try:
+            sched = await get_region(region_id)
+        except Exception:
+            return None  # не можем проверить всех — не угадываем
+        if _match_queues(sched.queues, queue):
+            having.append(region_id)
+    if len(having) == 1:
+        return REGION_PROVIDER.get(having[0])
+    return None
 
 
 def _should_handle(text: str | None) -> bool:
@@ -251,6 +289,29 @@ async def _send_long(message: Message, text: str) -> None:
         await message.reply(chunk, parse_mode="HTML", disable_web_page_preview=True)
 
 
+def _pref_text(place: str, queue: str | None, provider: str | None) -> str:
+    text = escape(place)
+    if queue:
+        text += f", очередь {escape(queue)}"
+    city = CITIES_BY_NAME.get(place)
+    if provider and city and len(city.regions) > 1:  # поставщика пишем, только где есть выбор
+        text += f" ({_provider_label(provider)})"
+    return text
+
+
+def _no_provider_text(city: City, provider: str | None) -> str:
+    have = sorted({_provider_label(REGION_PROVIDER.get(r)) for r in city.regions if REGION_PROVIDER.get(r)})
+    if len(city.regions) > 1 and have:
+        return (
+            f"В {escape(city.name)} нет поставщика {_provider_label(provider)} в моих данных. "
+            f"Есть: {escape(', '.join(have))}"
+        )
+    return (
+        f"Для «{escape(city.name)}» у меня один график на всё место — поставщика указывать не нужно: "
+        f"<code>свет {escape(_norm(city.name))}</code>"
+    )
+
+
 UNKNOWN_PLACE_HINT = (
     "Его просто нет в моём списке. Попробуй ближайший областной центр или область: "
     "<code>свет днепр</code>, <code>свет львівщина</code>, <code>свет киевская область</code>"
@@ -262,13 +323,22 @@ HELP_TEXT = (
     "<code>свет днепр</code> — все очереди города на сегодня\n"
     "<code>свет днепр 3.1</code> — одна очередь: есть ли свет сейчас и когда изменится\n"
     "<code>свет днепр 3</code> — все подочереди 3.x\n"
+    "<code>свет днепр 3.1 цэк</code> — только нужный поставщик (<code>дтэк</code> или <code>цэк</code>), "
+    "если в городе их несколько\n"
     "Можно по-украински (<code>світло дніпро</code>, <code>графік київ</code>), "
     "по области (<code>свет львівщина</code>) и по крупным городам (<code>свет кривой рог</code>)\n\n"
     "<b>Запомнить свою очередь</b> — лучше в личке со мной\n"
-    "<code>моника мой свет днепр 3.1</code> — запомнить\n"
+    "<code>моника мой свет днепр 3.1</code> — запомнить (можно с поставщиком: <code>… 3.1 цэк</code>)\n"
     "<code>свет</code> — дальше хватит одного слова\n"
     "<code>моника мой свет</code> — что я запомнила\n"
     "<code>моника забудь мой свет</code> — забыть\n\n"
+    "<b>Напоминания в личку</b>\n"
+    "<code>моника напоминай свет</code> — за 30 минут до отключения и до того, как дадут свет\n"
+    "<code>моника напоминай свет за 15</code> — за сколько минут предупреждать (5–180)\n"
+    "<code>моника не напоминай свет</code> — выключить\n"
+    "<code>моника комментируй свет</code> / <code>моника не комментируй свет</code> — "
+    "добавлять ли пару слов от меня (по умолчанию нет)\n"
+    "Ночью, с 23:00 до 07:00, напоминания приходят беззвучно\n\n"
     "<i>Свою очередь можно узнать на сайте или в боте вашего поставщика (ДТЭК, облэнерго). "
     "Данные неофициальные, время киевское.\n"
     "Если я не реагирую на какой-то город — значит, его просто нет в моём списке. "
@@ -304,20 +374,48 @@ async def outage_save(message: Message, pool):
                 parse_mode="HTML",
             )
         else:
-            place, queue = pref
-            what = f"{escape(place)}, очередь {escape(queue)}" if queue else escape(place)
-            await message.reply(f"Я помню: <b>{what}</b>. Посмотреть — просто <code>свет</code>", parse_mode="HTML")
+            what = _pref_text(pref.place, pref.queue, pref.provider)
+            bell = (
+                f"🔔 Напоминаю за {pref.lead_min} мин{' с комментариями' if pref.cute else ''} · "
+                "выключить: <code>моника не напоминай свет</code>"
+                if pref.notify
+                else "🔕 Напоминания выключены · включить: <code>моника напоминай свет</code>"
+            )
+            await message.reply(
+                f"Я помню: <b>{what}</b>. Посмотреть — просто <code>свет</code>\n{bell}", parse_mode="HTML"
+            )
         return
 
-    city, queue = _resolve(raw)
+    city, queue, provider = _resolve(raw)
     if city is None:
         await message.reply(f"Я не знаю место «{escape(raw)}».. " + UNKNOWN_PLACE_HINT, parse_mode="HTML")
         return
-    await set_pref(pool, user_id, city.name, queue)
+    if provider and not _regions_for(city, provider):
+        await message.reply(_no_provider_text(city, provider), parse_mode="HTML")
+        return
+
+    auto_detected = False
+    if provider is None and queue and len(city.regions) > 1:
+        provider = await _detect_provider(city, queue)
+        auto_detected = provider is not None
+    if len(_regions_for(city, provider)) == 1 and provider is None:
+        provider = REGION_PROVIDER.get(city.regions[0])  # у места один поставщик — запомним, если он известен
+
+    await set_pref(pool, user_id, city.name, queue, provider)
 
     if message.chat.type == "private":
-        what = f"{escape(city.name)}, очередь {escape(queue)}" if queue else escape(city.name)
-        tail = "" if queue else "\nОчередь не указана — буду показывать все. Лучше добавь свою: <code>моника мой свет днепр 3.1</code>"
+        what = _pref_text(city.name, queue, provider)
+        tail = ""
+        if not queue:
+            tail = "\nОчередь не указана — буду показывать все. Лучше добавь свою: <code>моника мой свет днепр 3.1</code>"
+        elif auto_detected:
+            tail = f"\n<i>Очередь {escape(queue)} есть только у {_provider_label(provider)} — запомнила его</i>"
+        elif len(_regions_for(city, provider)) > 1:
+            tail = (
+                "\nВ этом городе два поставщика, и очередь с таким номером есть у обоих — "
+                "буду показывать оба. Уточни своего (написан в квитанции): "
+                f"<code>моника мой свет {escape(_norm(raw))} дтэк</code> или <code>… цэк</code>"
+            )
         await message.reply(f"Запомнила: <b>{what}</b> 🌸\nТеперь хватит просто <code>свет</code>{tail}", parse_mode="HTML")
         return
 
@@ -337,16 +435,16 @@ async def outage_save(message: Message, pool):
 @router.message(F.text.func(_should_handle))
 async def outage_schedule(message: Message, pool):
     parsed = _parse(message.text)
-    query, city, queue = parsed.raw, parsed.city, parsed.queue
+    query, city, queue, provider = parsed.raw, parsed.city, parsed.queue, parsed.provider
 
     if query is None:  # голое «свет» / «моника свет» — по сохранённой очереди
         pref = await get_pref(pool, message.from_user.id)
         if pref is not None:
-            city = CITIES_BY_NAME.get(pref[0])
-            queue = pref[1]
+            city = CITIES_BY_NAME.get(pref.place)
+            queue, provider = pref.queue, pref.provider
             if city is None:  # место переименовали или убрали из словаря
                 await message.reply(
-                    f"Я помню «{escape(pref[0])}», но больше не знаю такого места.. "
+                    f"Я помню «{escape(pref.place)}», но больше не знаю такого места.. "
                     "Сохрани заново: <code>моника мой свет &lt;город&gt; &lt;очередь&gt;</code>",
                     parse_mode="HTML",
                 )
@@ -366,12 +464,26 @@ async def outage_schedule(message: Message, pool):
         await message.reply(f"Я не знаю место «{escape(query)}».. " + UNKNOWN_PLACE_HINT, parse_mode="HTML")
         return
 
+    regions = _regions_for(city, provider)
+    if not regions:
+        await message.reply(_no_provider_text(city, provider), parse_mode="HTML")
+        return
+
+    # Поставщик не указан, а очередь есть только у одного из них — показываем только его
+    detected = None
+    if provider is None and queue and len(regions) > 1:
+        detected = await _detect_provider(city, queue)
+        if detected:
+            regions = _regions_for(city, detected)
+
+    shown_provider = provider or detected
+    label = f" · {_provider_label(shown_provider)}" if shown_provider and len(city.regions) > 1 else ""
     if queue:
-        blocks: list[str] = [f"📍 <b>{escape(city.name)}</b>, очередь {escape(queue)}"]
+        blocks: list[str] = [f"📍 <b>{escape(city.name)}</b>, очередь {escape(queue)}{label}"]
     else:
         # Файл региона общий на всю область — подсказываем, что ищем свою очередь в графике области
-        blocks = [f"📍 <b>{escape(city.name)}</b> — график по очередям, найди свою"]
-    for region_id in city.regions:
+        blocks = [f"📍 <b>{escape(city.name)}</b>{label} — график по очередям, найди свою"]
+    for region_id in regions:
         try:
             sched = await get_region(region_id)
             blocks.append(render_queue(sched, queue) if queue else render_region(sched))
@@ -385,7 +497,10 @@ async def outage_schedule(message: Message, pool):
     if not queue:
         example = escape(_norm(query or city.name))
         footer = f"Своя очередь подробно: <code>свет {example} 3.1</code>\n" + footer
-    if len(city.regions) > 1:
-        footer = "<i>В городе несколько поставщиков — смотри свой (написан в квитанции)</i>\n" + footer
+    if len(regions) > 1:
+        footer = (
+            "<i>В городе несколько поставщиков — смотри свой (написан в квитанции) "
+            "или добавь его в конце: «… дтэк» / «… цэк»</i>\n" + footer
+        )
 
     await _send_long(message, "\n\n".join(blocks) + "\n\n" + footer)

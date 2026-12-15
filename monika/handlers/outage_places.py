@@ -9,6 +9,18 @@
 """
 from __future__ import annotations
 
+# Поставщики, которых можно указать явно: «свет днепр 3.1 цэк». Пока выбор есть только в Днепре,
+# но привязка общая — если источник добавит второго поставщика где-то ещё, достаточно дописать сюда.
+PROVIDER_LABELS = {"dtek": "ДТЭК", "cek": "ЦЭК"}
+PROVIDER_ALIASES = {
+    "дтэк": "dtek", "дтек": "dtek", "dtek": "dtek",
+    "цэк": "cek", "цек": "cek", "cek": "cek",
+}
+REGION_PROVIDER = {  # файл outage-data → поставщик (у остальных — облэнерго, выбирать не из чего)
+    "kyiv": "dtek", "kyiv-region": "dtek", "dnipro": "dtek", "odesa": "dtek",
+    "dnipro-cek": "cek",
+}
+
 KYIV = ("kyiv",)
 KYIV_REG = ("kyiv-region",)
 DNIPRO_REG = ("dnipro",)

@@ -44,6 +44,7 @@ from sayori.sayori_register import (
     register_sayori_middlewares,
 )
 from yuri.yuri_register import register_yuri_handlers
+from monika.handlers.outage_notify import start_outage_notifier
 
 ALLOWED_UPDATES = ["message", "callback_query"]
 
@@ -112,6 +113,9 @@ async def build_dispatchers():
     register_bot("monika", monika_bot)
     register_bot("sayori", sayori_bot)
     register_bot("yuri", yuri_bot)
+
+    # Напоминания об отключениях света — фоновая задача Моники (раз в минуту)
+    start_outage_notifier(monika_bot, pool)
 
     logger.info("Dispatchers ready: Monika, Sayori, Yuri")
 
