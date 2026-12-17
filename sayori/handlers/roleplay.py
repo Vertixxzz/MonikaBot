@@ -24,6 +24,7 @@ FORBIDDEN = ["мут", "бан", "варн", "кик"]
 MAX_COMMANDS_PER_CHAT = 100
 MIN_TRIGGER_LEN = 2
 MAX_ACTION_LEN = 50
+MAX_MESSAGE_LEN = 4096
 
 CREATE_REGEX = r'^сайори создать\s+"(.+?)"\s+"(12|21)"\s+"(.+?)"$'
 
@@ -213,7 +214,16 @@ async def list_rp(message: Message):
 
     cmds = list(RP_COMMANDS[chat_id].keys())
 
-    await message.answer("RP команды:\n" + "\n".join(cmds[:30]))
+    # длинный список делим на части: в одно сообщение Telegram влезает 4096 символов
+    text = f"RP команды ({len(cmds)}):"
+    for cmd in cmds:
+        if len(text) + 1 + len(cmd) > MAX_MESSAGE_LEN:
+            await message.answer(text)
+            text = cmd
+        else:
+            text += "\n" + cmd
+
+    await message.answer(text)
 
 
 # ===================== RELOAD (ADMIN ONLY) =====================
@@ -246,7 +256,7 @@ async def rp_filter(message: Message, pool):
     if option == "добавиться":
         if await add_to_rp_filter(pool, user_id):
             await message.answer(
-                "Готово! РП-действия на тебя больше не работают.\n"
+                "Готово! РП-действия на тебя больше не работают, но и тебе они недоступны.\n"
                 "Вернуть: сайори фильтр удалиться"
             )
         else:
@@ -254,7 +264,7 @@ async def rp_filter(message: Message, pool):
 
     elif option == "удалиться":
         if await remove_from_rp_filter(pool, user_id):
-            await message.answer("Готово! РП-действия на тебя снова работают.")
+            await message.answer("Готово! РП-действия снова работают: и на тебя, и от тебя.")
         else:
             await message.answer("Тебя и так нет в РП-фильтре.")
 
@@ -262,7 +272,7 @@ async def rp_filter(message: Message, pool):
         state = "включён" if await is_in_rp_filter(pool, user_id) else "выключен"
         await message.answer(
             f"Твой РП-фильтр сейчас {state}.\n\n"
-            "сайори фильтр добавиться - РП-действия на тебя не работают\n"
+            "сайори фильтр добавиться - РП-действия не работают ни на тебя, ни от тебя\n"
             "сайори фильтр удалиться - снова работают"
         )
 
@@ -291,6 +301,14 @@ async def rp_handler(message: Message, pool):
         return
 
     target_id, target_username = target_data
+
+    # фильтр работает в обе стороны: сам в фильтре — других тоже не трогаешь
+    if await is_in_rp_filter(pool, sender.id):
+        await message.answer(
+            "Ты в РП-фильтре, поэтому РП-действия тебе недоступны.\n"
+            "Выйти: сайори фильтр удалиться"
+        )
+        return
 
     if await is_in_rp_filter(pool, target_id):
         # без имени, чтобы не пинговать того, кто просил его не трогать
