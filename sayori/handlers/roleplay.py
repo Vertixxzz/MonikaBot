@@ -4,6 +4,15 @@ from aiogram.types import Message
 import re
 import html
 
+from common.db.roleplay import (
+    add_rp_command,
+    add_to_rp_filter,
+    delete_rp_command,
+    get_all_rp_commands,
+    is_in_rp_filter,
+    remove_from_rp_filter,
+)
+
 router = Router()
 
 # ===================== CACHE =====================
@@ -22,9 +31,7 @@ CREATE_REGEX = r'^сайори создать\s+"(.+?)"\s+"(12|21)"\s+"(.+?)"$'
 # ===================== LOAD =====================
 
 async def load_rp_commands(pool):
-    rows = await pool.fetch(
-        "SELECT chat_id, trigger, user_order, action FROM rp_commands"
-    )
+    rows = await get_all_rp_commands(pool)
 
     RP_COMMANDS.clear()
 
@@ -52,7 +59,20 @@ async def is_admin(message: Message) -> bool:
     return member.status in ("administrator", "creator")
 
 
-async def resolve_target(message: Message, pool):
+def find_trigger(chat_id: int, words: list[str]) -> str | None:
+    """Самый длинный триггер чата, с которого начинается сообщение."""
+    words = [w.lower() for w in words]
+    best, best_len = None, 0
+
+    for trigger in RP_COMMANDS.get(chat_id, {}):
+        t_words = trigger.split()
+        if len(t_words) > best_len and words[:len(t_words)] == t_words:
+            best, best_len = trigger, len(t_words)
+
+    return best
+
+
+async def resolve_target(message: Message, pool, args: list[str]):
     # 1. reply
     if message.reply_to_message:
         u = message.reply_to_message.from_user
@@ -63,11 +83,9 @@ async def resolve_target(message: Message, pool):
 
         return u.id, u.username
 
-    # 2. @username
-    parts = message.text.split()
-
-    if len(parts) >= 2:
-        username = parts[1].lstrip("@").lower()
+    # 2. @username (первое слово после триггера)
+    if args:
+        username = args[0].lstrip("@").lower()
 
         from common.db.utilities import get_user_id_by_username
 
@@ -84,6 +102,7 @@ async def resolve_target(message: Message, pool):
 def render(order: str, action: str, sender, target_id, target_username):
     m_sender = mention(sender.id, sender.username or sender.first_name)
     m_target = mention(target_id, target_username)
+    action = html.escape(action)
 
     if order == "12":
         return f"{m_sender} {action} {m_target}"
@@ -109,7 +128,7 @@ async def create_rp(message: Message, pool):
 
     trigger, order, action = match.groups()
 
-    trigger = trigger.lower().strip()
+    trigger = " ".join(trigger.lower().split())
     action = action.strip()
     chat_id = message.chat.id
 
@@ -132,22 +151,19 @@ async def create_rp(message: Message, pool):
         await message.answer("Слишком много команд в чате.")
         return
 
-    if trigger in FORBIDDEN:
+    if trigger.split()[0] in FORBIDDEN:
         await message.answer("Ага! захотел!")
         return
 
 
     # --- запись ---
-    await pool.execute(
-        """
-        INSERT INTO rp_commands (chat_id, trigger, user_order, action, created_by)
-        VALUES ($1, $2, $3, $4, $5)
-        """,
-        chat_id,
-        trigger,
-        order,
-        action,
-        message.from_user.id,
+    await add_rp_command(
+        pool,
+        chat_id=chat_id,
+        trigger=trigger,
+        user_order=order,
+        action=action,
+        created_by=message.from_user.id,
     )
 
     # --- кэш ---
@@ -166,18 +182,19 @@ async def delete_rp(message: Message, pool):
         await message.answer("Использование: сайори удалить <триггер>")
         return
 
-    trigger = parts[2].lower().strip()
+    # триггер может быть из нескольких слов и в кавычках, как при создании
+    words = " ".join(parts[2:]).lower().strip('"').split()
     chat_id = message.chat.id
 
-    if chat_id not in RP_COMMANDS or trigger not in RP_COMMANDS[chat_id]:
+    trigger = next(
+        (t for t in RP_COMMANDS.get(chat_id, {}) if t.split() == words),
+        None,
+    )
+    if trigger is None:
         await message.answer("Такой команды нет.")
         return
 
-    await pool.execute(
-        "DELETE FROM rp_commands WHERE chat_id = $1 AND trigger = $2",
-        chat_id,
-        trigger,
-    )
+    await delete_rp_command(pool, chat_id, trigger)
 
     RP_COMMANDS[chat_id].pop(trigger, None)
 
@@ -214,29 +231,71 @@ async def reload_rp(message: Message, pool):
     await message.answer("Команды перезагружены.")
 
 
+# ===================== FILTER =====================
+
+@router.message(lambda msg: msg.text and msg.text.lower().split()[:2] == ["сайори", "фильтр"])
+async def rp_filter(message: Message, pool):
+    # от имени канала/анонимного админа from_user — общий служебный аккаунт, а не человек
+    if not message.from_user or message.sender_chat:
+        await message.answer("Не вижу, кто ты! Напиши от своего аккаунта, а не анонимно.")
+        return
+
+    user_id = message.from_user.id
+    option = " ".join(message.text.lower().split()[2:])
+
+    if option == "добавиться":
+        if await add_to_rp_filter(pool, user_id):
+            await message.answer(
+                "Готово! РП-действия на тебя больше не работают.\n"
+                "Вернуть: сайори фильтр удалиться"
+            )
+        else:
+            await message.answer("Ты уже в РП-фильтре.")
+
+    elif option == "удалиться":
+        if await remove_from_rp_filter(pool, user_id):
+            await message.answer("Готово! РП-действия на тебя снова работают.")
+        else:
+            await message.answer("Тебя и так нет в РП-фильтре.")
+
+    else:
+        state = "включён" if await is_in_rp_filter(pool, user_id) else "выключен"
+        await message.answer(
+            f"Твой РП-фильтр сейчас {state}.\n\n"
+            "сайори фильтр добавиться - РП-действия на тебя не работают\n"
+            "сайори фильтр удалиться - снова работают"
+        )
+
+
 # ===================== RP HANDLER =====================
 
 @router.message(
     lambda msg: (
         msg.text
-        and msg.chat.id in RP_COMMANDS
-        and msg.text.split()[0].lower() in RP_COMMANDS[msg.chat.id]
+        and find_trigger(msg.chat.id, msg.text.split()) is not None
     )
 )
 async def rp_handler(message: Message, pool):
     parts = message.text.split()
-    cmd = parts[0].lower()
     chat_id = message.chat.id
+    cmd = find_trigger(chat_id, parts)
+    if cmd is None:
+        return
 
     sender = message.from_user
     if not sender:
         return
 
-    target_data = await resolve_target(message, pool)
+    target_data = await resolve_target(message, pool, parts[len(cmd.split()):])
     if not target_data:
         return
 
     target_id, target_username = target_data
+
+    if await is_in_rp_filter(pool, target_id):
+        # без имени, чтобы не пинговать того, кто просил его не трогать
+        await message.answer("Этот участник включил РП-фильтр, действие отменено.")
+        return
 
     order, action = RP_COMMANDS[chat_id][cmd]
 
